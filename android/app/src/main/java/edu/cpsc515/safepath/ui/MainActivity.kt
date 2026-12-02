@@ -93,6 +93,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnScenarioQuake: Button
     private lateinit var btnScenarioFlood: Button
     private lateinit var tvAdminCenterGps: TextView
+    private lateinit var cardAdminActiveAlerts: View
+    private lateinit var tvAdminActiveAlertsHeader: TextView
+    private lateinit var tvAdminActiveAlertsDetails: TextView
     private lateinit var spinnerAdminCategory: Spinner
     private lateinit var spinnerAdminSeverity: Spinner
     private lateinit var tvAdminRadiusLabel: TextView
@@ -102,18 +105,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnAdminClear: Button
     private lateinit var btnAdminResetFleet: Button
 
-    // Fleet Status TextViews
-    private lateinit var tvFleetStatusDaniel: TextView
-    private lateinit var tvFleetStatusJohan: TextView
-    private lateinit var tvFleetStatusJie: TextView
-    private lateinit var tvFleetStatusYu: TextView
-    private lateinit var tvFleetStatusSiling: TextView
+    // Fleet Status Container & Title
+    private lateinit var tvAdminFleetTitle: TextView
+    private lateinit var layoutAdminFleetContainer: LinearLayout
 
     // Admin Pin & Radius State
     private var adminLat: Double = 33.8800
     private var adminLng: Double = -117.8860
     private var adminRadius: Double = 200.0
     private var isAdminMapLoaded: Boolean = false
+    private var isSyncingAdminControls: Boolean = false
 
     companion object {
         const val EXTRA_ROLE = "extra_role"
@@ -129,23 +130,45 @@ class MainActivity : AppCompatActivity() {
     private var loggedLat: Double = 33.8802
     private var loggedLng: Double = -117.8858
 
-    // 5 Campus Students (Exact accounts requested)
+    // 5 Campus Students (Exact accounts requested, aligned with Student chips & Fleet list)
     data class StudentState(
         val email: String,
-        val name: String,
+        var name: String,
         var lat: Double,
         var lng: Double,
         var inHazard: Boolean = false,
+        var proximityWarning: Boolean = false,
+        var serverStatus: String = "NORMAL",
         var distanceMeters: Int = 0,
         var estMinutes: Int = 0,
         var targetHaven: String = ""
     )
 
+    private val emailAliases = mapOf(
+        "johan.liman@csu.fullerton.edu" to "johaliman@csu.fullerton.edu",
+        "johanliman@csu.fullerton.edu" to "johaliman@csu.fullerton.edu",
+        "johanliman" to "johaliman@csu.fullerton.edu",
+        "daniel.wu@csu.fullerton.edu" to "d.wu@csu.fullerton.edu",
+        "danielwu@csu.fullerton.edu" to "d.wu@csu.fullerton.edu",
+        "jie.chen@csu.fullerton.edu" to "jchen102951@csu.fullerton.edu",
+        "jiechen@csu.fullerton.edu" to "jchen102951@csu.fullerton.edu",
+        "yucheng.chang@csu.fullerton.edu" to "yu-cheng.chang@csu.fullerton.edu",
+        "yuchengchang@csu.fullerton.edu" to "yu-cheng.chang@csu.fullerton.edu",
+        "yu.chang@csu.fullerton.edu" to "yu-cheng.chang@csu.fullerton.edu",
+        "siling.liu@csu.fullerton.edu" to "siling313@csu.fullerton.edu",
+        "silingliu@csu.fullerton.edu" to "siling313@csu.fullerton.edu"
+    )
+
+    private fun resolveCanonicalEmail(rawEmail: String): String {
+        val norm = rawEmail.trim().lowercase()
+        return emailAliases[norm] ?: norm
+    }
+
     private val students = mutableListOf(
-        StudentState("johaliman@csu.fullerton.edu", "Johan", 33.8802, -117.8858),
         StudentState("d.wu@csu.fullerton.edu", "Daniel", 33.8813, -117.8854),
-        StudentState("yu-cheng.chang@csu.fullerton.edu", "Yu", 33.8820, -117.8885),
+        StudentState("johaliman@csu.fullerton.edu", "Johan", 33.8802, -117.8858),
         StudentState("jchen102951@csu.fullerton.edu", "Jie", 33.8829, -117.8828),
+        StudentState("yu-cheng.chang@csu.fullerton.edu", "Yu", 33.8820, -117.8885),
         StudentState("siling313@csu.fullerton.edu", "Siling", 33.8835, -117.8870)
     )
 
@@ -171,6 +194,10 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var moveRunnable: Runnable? = null
     private var moveAllRunnable: Runnable? = null
+    private val gson = Gson()
+    private var sseSubscription: SafePathApiClient.SseSubscription? = null
+    private var lastAdminFitAlertSignature: String? = null
+    private var lastServerLatencyMs: Long = 14L
 
     // Simulation & Safe Zones
     private val activeAlerts = mutableListOf<EmergencyAlert>()
@@ -197,22 +224,25 @@ class MainActivity : AppCompatActivity() {
         pathfinder = SafeRoutePathfinder(walkwayNodes, walkwayEdges, safeZones)
 
         loggedRole = intent.getStringExtra(EXTRA_ROLE) ?: "Student"
-        loggedEmail = intent.getStringExtra(EXTRA_EMAIL) ?: "johanliman@csu.fullerton.edu"
+        loggedEmail = resolveCanonicalEmail(intent.getStringExtra(EXTRA_EMAIL) ?: "johaliman@csu.fullerton.edu")
         loggedName = intent.getStringExtra(EXTRA_NAME) ?: "Johan"
         loggedLat = intent.getDoubleExtra(EXTRA_LAT, 33.8802)
         loggedLng = intent.getDoubleExtra(EXTRA_LNG, -117.8858)
 
-        val existingIndex = students.indexOfFirst {
-            it.email.equals(loggedEmail, ignoreCase = true) ||
-            (loggedEmail.contains("johan", ignoreCase = true) && it.email.contains("joha", ignoreCase = true))
-        }
-        if (existingIndex != -1) {
-            activeStudentIndex = existingIndex
-            students[existingIndex].lat = loggedLat
-            students[existingIndex].lng = loggedLng
+        if (!loggedRole.equals("Admin", ignoreCase = true)) {
+            val existingIndex = students.indexOfFirst {
+                it.email.equals(loggedEmail, ignoreCase = true)
+            }
+            if (existingIndex != -1) {
+                activeStudentIndex = existingIndex
+                students[existingIndex].lat = loggedLat
+                students[existingIndex].lng = loggedLng
+            } else {
+                val customStudent = StudentState(loggedEmail, loggedName, loggedLat, loggedLng)
+                students.add(0, customStudent)
+                activeStudentIndex = 0
+            }
         } else {
-            val customStudent = StudentState(loggedEmail, loggedName, loggedLat, loggedLng)
-            students.add(0, customStudent)
             activeStudentIndex = 0
         }
 
@@ -235,11 +265,27 @@ class MainActivity : AppCompatActivity() {
             findViewById<TextView>(R.id.tvStudentIdentity).text = "🧑 Logged In: $loggedName ($loggedEmail)"
             switchStudent(activeStudentIndex)
             selectTab(false)
+            checkPermissionsAndStartService()
         }
 
-        checkPermissionsAndStartService()
         startMetricsMonitoring()
-        startServerPolling()
+        startRealtimeSync()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ensureSseConnected()
+        lifecycleScope.launch {
+            syncFromServer(fitMapOnAlertChange = true)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        sseSubscription?.close()
+        sseSubscription = null
+        moveRunnable?.let { mainHandler.removeCallbacks(it) }
+        moveAllRunnable?.let { mainHandler.removeCallbacks(it) }
     }
 
     private fun bindViews() {
@@ -290,6 +336,9 @@ class MainActivity : AppCompatActivity() {
         btnScenarioQuake = findViewById(R.id.btnScenarioQuake)
         btnScenarioFlood = findViewById(R.id.btnScenarioFlood)
         tvAdminCenterGps = findViewById(R.id.tvAdminCenterGps)
+        cardAdminActiveAlerts = findViewById(R.id.cardAdminActiveAlerts)
+        tvAdminActiveAlertsHeader = findViewById(R.id.tvAdminActiveAlertsHeader)
+        tvAdminActiveAlertsDetails = findViewById(R.id.tvAdminActiveAlertsDetails)
         spinnerAdminCategory = findViewById(R.id.spinnerAdminCategory)
         spinnerAdminSeverity = findViewById(R.id.spinnerAdminSeverity)
         tvAdminRadiusLabel = findViewById(R.id.tvAdminRadiusLabel)
@@ -299,11 +348,8 @@ class MainActivity : AppCompatActivity() {
         btnAdminClear = findViewById(R.id.btnAdminClear)
         btnAdminResetFleet = findViewById(R.id.btnAdminResetFleet)
 
-        tvFleetStatusDaniel = findViewById(R.id.tvFleetStatusDaniel)
-        tvFleetStatusJohan = findViewById(R.id.tvFleetStatusJohan)
-        tvFleetStatusJie = findViewById(R.id.tvFleetStatusJie)
-        tvFleetStatusYu = findViewById(R.id.tvFleetStatusYu)
-        tvFleetStatusSiling = findViewById(R.id.tvFleetStatusSiling)
+        tvAdminFleetTitle = findViewById(R.id.tvAdminFleetTitle)
+        layoutAdminFleetContainer = findViewById(R.id.layoutAdminFleetContainer)
     }
 
     private fun setupSpinners() {
@@ -384,7 +430,7 @@ class MainActivity : AppCompatActivity() {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 adminRadius = progress.toDouble()
                 tvAdminRadiusLabel.text = "GEOFENCE RADIUS: $progress METERS"
-                if (isAdminMapLoaded) {
+                if (isAdminMapLoaded && fromUser) {
                     adminMapWebView.evaluateJavascript("updateRadius($progress);", null)
                 }
             }
@@ -427,9 +473,11 @@ class MainActivity : AppCompatActivity() {
 
             layoutStudentPanel.visibility = View.GONE
             layoutAdminPanel.visibility = View.VISIBLE
+            updateAdminActiveAlertsCard()
             updateAdminFleetDisplay()
             if (isAdminMapLoaded) {
-                refreshAdminMapDisplay()
+                adminMapWebView.evaluateJavascript("if (typeof map !== 'undefined') map.invalidateSize();", null)
+                refreshAdminMapDisplay(fitView = activeAlerts.isNotEmpty())
             }
         } else {
             tabStudentPanel.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#2563EB")))
@@ -450,7 +498,7 @@ class MainActivity : AppCompatActivity() {
 
         tvAdminCenterGps.text = "📍 Center: ${String.format("%.4f, %.4f", lat, lng)}"
         tvAdminRadiusLabel.text = "GEOFENCE RADIUS: $radius METERS"
-        seekBarAdminRadius.progress = radius
+        seekBarAdminRadius.progress = radius.coerceIn(50, 800)
         etAdminInstructions.setText(instructions)
 
         val idx = alertCategoryList.indexOfFirst { it.contains(typeName, ignoreCase = true) }
@@ -461,6 +509,57 @@ class MainActivity : AppCompatActivity() {
         if (isAdminMapLoaded) {
             adminMapWebView.evaluateJavascript("setEpicenter($lat, $lng, $radius);", null)
         }
+    }
+
+    private fun syncAdminControlsToAlert(alert: EmergencyAlert) {
+        isSyncingAdminControls = true
+        try {
+            adminLat = alert.latitude
+            adminLng = alert.longitude
+            val clampedRadius = alert.radiusMeters.toInt().coerceIn(50, 800)
+            adminRadius = alert.radiusMeters
+
+            tvAdminCenterGps.text = "📍 Center: ${String.format("%.4f, %.4f", alert.latitude, alert.longitude)}"
+            tvAdminRadiusLabel.text = "GEOFENCE RADIUS: ${alert.radiusMeters.toInt()} METERS"
+            seekBarAdminRadius.progress = clampedRadius
+            etAdminInstructions.setText(alert.instructions)
+
+            val idx = alertCategoryList.indexOfFirst {
+                it.contains(alert.type.serverId, ignoreCase = true) ||
+                    it.contains(alert.type.displayName, ignoreCase = true)
+            }
+            if (idx in alertCategoryList.indices) {
+                spinnerAdminCategory.setSelection(idx)
+            }
+
+            val sevIdx = severityLevels.indexOfFirst { it.equals(alert.severity.name, ignoreCase = true) }
+            if (sevIdx in severityLevels.indices) {
+                spinnerAdminSeverity.setSelection(sevIdx)
+            }
+        } finally {
+            isSyncingAdminControls = false
+        }
+    }
+
+    private fun updateAdminActiveAlertsCard() {
+        if (!::cardAdminActiveAlerts.isInitialized) return
+        if (activeAlerts.isEmpty()) {
+            cardAdminActiveAlerts.visibility = View.GONE
+            return
+        }
+        cardAdminActiveAlerts.visibility = View.VISIBLE
+        tvAdminActiveAlertsHeader.text = "🚨 ACTIVE DISPATCHED ALERTS (${activeAlerts.size})"
+        val summary = activeAlerts.joinToString("\n\n") { alert ->
+            val affectedCount = students.count { st ->
+                val d = FloatArray(1)
+                android.location.Location.distanceBetween(st.lat, st.lng, alert.latitude, alert.longitude, d)
+                d[0] <= alert.radiusMeters
+            }
+            "${alert.type.icon} ${alert.title}\n" +
+                "Radius: ${alert.radiusMeters.toInt()}m · Center: ${String.format("%.4f, %.4f", alert.latitude, alert.longitude)} · $affectedCount in hazard\n" +
+                alert.instructions
+        }
+        tvAdminActiveAlertsDetails.text = summary
     }
 
     private fun broadcastAdminAlert() {
@@ -486,35 +585,35 @@ class MainActivity : AppCompatActivity() {
             active = true
         )
 
-        activeAlerts.clear()
-        activeAlerts.add(alert)
-
         lifecycleScope.launch {
-            apiClient.broadcastAdminAlert(alert)
-            withContext(Dispatchers.Main) {
-                evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
-                refreshMapDisplay()
-                refreshAdminMapDisplay()
-                updateAdminFleetDisplay()
+            val success = apiClient.broadcastAdminAlert(alert)
+            if (success) {
+                syncFromServer(fitMapOnAlertChange = true)
                 Toast.makeText(this@MainActivity, "🚨 Emergency Broadcast Dispatched!", Toast.LENGTH_SHORT).show()
+            } else {
+                applyIncomingAlerts(listOf(alert), fitMapOnAlertChange = true)
+                Toast.makeText(this@MainActivity, "⚠️ Offline mode: Alert shown locally.", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     private fun clearAdminAlerts() {
-        activeAlerts.clear()
         lifecycleScope.launch {
-            apiClient.clearAllAlerts()
+            val success = apiClient.clearAllAlerts()
             withContext(Dispatchers.Main) {
+                activeAlerts.clear()
+                lastAdminFitAlertSignature = null
                 students.forEach {
                     it.inHazard = false
+                    it.proximityWarning = false
+                    it.serverStatus = "NORMAL"
                     it.targetHaven = ""
                 }
                 evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
-                refreshMapDisplay()
-                refreshAdminMapDisplay()
-                updateAdminFleetDisplay()
-                Toast.makeText(this@MainActivity, "✅ All alerts cleared. Campus is safe!", Toast.LENGTH_SHORT).show()
+                updateAdminActiveAlertsCard()
+                refreshAdminMapDisplay(fitView = false)
+                val msg = if (success) "✅ All alerts cleared. Campus is safe!" else "⚠️ Cleared locally (server unreachable)."
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -528,51 +627,92 @@ class MainActivity : AppCompatActivity() {
             Pair(33.8835, -117.8870)
         )
         students.forEachIndexed { i, st ->
-            st.lat = initialCoords[i].first
-            st.lng = initialCoords[i].second
-            st.inHazard = false
-            syncLocationToServer(st)
+            if (i < initialCoords.size) {
+                st.lat = initialCoords[i].first
+                st.lng = initialCoords[i].second
+                st.inHazard = false
+                st.proximityWarning = false
+                st.serverStatus = "NORMAL"
+            }
         }
 
         lifecycleScope.launch {
             apiClient.resetFleetLocations()
+            syncFromServer(fitMapOnAlertChange = false)
             withContext(Dispatchers.Main) {
-                evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
-                refreshMapDisplay()
-                refreshAdminMapDisplay()
-                updateAdminFleetDisplay()
                 Toast.makeText(this@MainActivity, "✅ Student fleet reset to initial building locations", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     private fun updateAdminFleetDisplay() {
-        val pairs = listOf(
-            Pair(students[0], tvFleetStatusDaniel),
-            Pair(students[1], tvFleetStatusJohan),
-            Pair(students[2], tvFleetStatusJie),
-            Pair(students[3], tvFleetStatusYu),
-            Pair(students[4], tvFleetStatusSiling)
-        )
+        if (!::layoutAdminFleetContainer.isInitialized) return
+        tvAdminFleetTitle.text = "👥 CONNECTED STUDENT FLEET (${students.size})"
+        layoutAdminFleetContainer.removeAllViews()
 
-        pairs.forEach { (st, tv) ->
-            if (activeAlerts.isNotEmpty()) {
-                if (st.inHazard) {
-                    tv.text = "🚨 IN HAZARD (${st.distanceMeters}m | ~${st.estMinutes}m)"
-                    tv.setTextColor(Color.parseColor("#DC2626"))
+        val density = resources.displayMetrics.density
+        val padV = (7 * density).toInt()
+        val dividerHeight = max(1, (0.5f * density).roundToInt())
+
+        students.forEachIndexed { index, st ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, padV, 0, padV)
+            }
+
+            val tvName = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                text = "🧑 ${st.name}"
+                setTextColor(Color.parseColor("#0F172A"))
+                textSize = 12f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+            }
+
+            val tvStatus = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                textSize = 11f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+
+                if (activeAlerts.isNotEmpty()) {
+                    when {
+                        st.inHazard -> {
+                            text = "🚨 IN HAZARD (${st.distanceMeters}m | ~${st.estMinutes}m)"
+                            setTextColor(Color.parseColor("#DC2626"))
+                        }
+                        st.proximityWarning -> {
+                            text = "⚠️ PROXIMITY WARNING"
+                            setTextColor(Color.parseColor("#D97706"))
+                        }
+                        else -> {
+                            text = "🟢 Safe (Outside Hazard)"
+                            setTextColor(Color.parseColor("#16A34A"))
+                        }
+                    }
                 } else {
-                    val haven = if (st.targetHaven.isNotEmpty()) st.targetHaven else "SZ"
-                    tv.text = "🟢 Safe (${st.distanceMeters}m to $haven)"
-                    tv.setTextColor(Color.parseColor("#16A34A"))
+                    text = "🟢 Safe (Normal)"
+                    setTextColor(Color.parseColor("#16A34A"))
                 }
-            } else {
-                tv.text = "🟢 Safe (Normal)"
-                tv.setTextColor(Color.parseColor("#16A34A"))
+            }
+
+            row.addView(tvName)
+            row.addView(tvStatus)
+            layoutAdminFleetContainer.addView(row)
+
+            if (index < students.lastIndex) {
+                val divider = View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dividerHeight)
+                    setBackgroundColor(Color.parseColor("#E2E8F0"))
+                }
+                layoutAdminFleetContainer.addView(divider)
             }
         }
 
         if (isAdminMapLoaded) {
-            refreshAdminMapDisplay()
+            refreshAdminMapDisplay(fitView = false)
         }
     }
 
@@ -619,7 +759,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 isAdminMapLoaded = true
-                refreshAdminMapDisplay()
+                refreshAdminMapDisplay(fitView = activeAlerts.isNotEmpty())
             }
         }
 
@@ -679,17 +819,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshMapDisplay() {
-        if (!isMapLoaded) return
+        if (!isMapLoaded || students.isEmpty() || activeStudentIndex !in students.indices) return
 
         val active = students[activeStudentIndex]
-        mapWebView.evaluateJavascript("updateUser('${active.name}', ${active.lat}, ${active.lng}, ${active.inHazard});", null)
+        val safeActiveName = gson.toJson(active.name)
+        mapWebView.evaluateJavascript("updateUser($safeActiveName, ${active.lat}, ${active.lng}, ${active.inHazard});", null)
 
         // When logged in as student, only see their own name and location!
         if (loggedRole.equals("Admin", ignoreCase = true)) {
             val others = students.filterIndexed { i, _ -> i != activeStudentIndex }.map {
                 mapOf("email" to it.email, "name" to it.name, "lat" to it.lat, "lng" to it.lng, "inHazard" to it.inHazard)
             }
-            val othersJson = Gson().toJson(others)
+            val othersJson = gson.toJson(others)
             mapWebView.evaluateJavascript("setOtherStudents($othersJson);", null)
         } else {
             // Student role: Never show other students on the personal student map!
@@ -697,30 +838,66 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (activeAlerts.isNotEmpty()) {
-            val alert = activeAlerts[0]
-            mapWebView.evaluateJavascript("setHazard(${alert.latitude}, ${alert.longitude}, ${alert.radiusMeters}, '${alert.title}');", null)
+            val alertsPayload = activeAlerts.map {
+                mapOf(
+                    "latitude" to it.latitude,
+                    "longitude" to it.longitude,
+                    "radiusMeters" to it.radiusMeters,
+                    "title" to it.title
+                )
+            }
+            mapWebView.evaluateJavascript("setHazards(${gson.toJson(alertsPayload)});", null)
         } else {
             mapWebView.evaluateJavascript("clearHazard();", null)
         }
     }
 
-    private fun refreshAdminMapDisplay() {
+    private fun alertSignature(alerts: List<EmergencyAlert>): String {
+        return alerts.joinToString("|") {
+            "${it.id}:${it.type.name}:${it.severity.name}:${it.title}:${it.latitude}:${it.longitude}:${it.radiusMeters}:${it.active}"
+        }
+    }
+
+    private fun fleetSignature(list: List<StudentState>): String {
+        return list.joinToString("|") {
+            "${it.email}:${it.name}:${it.lat}:${it.lng}:${it.serverStatus}"
+        }
+    }
+
+    private fun refreshAdminMapDisplay(fitView: Boolean = false) {
         if (!isAdminMapLoaded) return
         if (activeAlerts.isEmpty()) {
             adminMapWebView.evaluateJavascript("clearHazard();", null)
             adminMapWebView.evaluateJavascript("setEpicenter($adminLat, $adminLng, $adminRadius);", null)
         } else {
-            val alert = activeAlerts[0]
-            val safeTitle = alert.title.replace("'", "\\'")
+            val currentSig = alertSignature(activeAlerts)
+            val shouldFit = fitView && (lastAdminFitAlertSignature != currentSig)
+            if (shouldFit) {
+                lastAdminFitAlertSignature = currentSig
+            }
+            val alertsPayload = activeAlerts.map {
+                mapOf(
+                    "latitude" to it.latitude,
+                    "longitude" to it.longitude,
+                    "radiusMeters" to it.radiusMeters,
+                    "title" to it.title
+                )
+            }
             adminMapWebView.evaluateJavascript("clearEpicenterPin();", null)
-            adminMapWebView.evaluateJavascript("setHazard(${alert.latitude}, ${alert.longitude}, ${alert.radiusMeters}, '$safeTitle');", null)
+            adminMapWebView.evaluateJavascript("setHazards(${gson.toJson(alertsPayload)}, $shouldFit);", null)
         }
 
         val fleet = students.map {
-            mapOf("email" to it.email, "name" to it.name, "lat" to it.lat, "lng" to it.lng, "inHazard" to it.inHazard)
+            mapOf(
+                "email" to it.email,
+                "name" to it.name,
+                "lat" to it.lat,
+                "lng" to it.lng,
+                "inHazard" to it.inHazard,
+                "proximityWarning" to it.proximityWarning
+            )
         }
-        val fleetJson = Gson().toJson(fleet)
-        adminMapWebView.evaluateJavascript("setFleetStudents($fleetJson);", null)
+        adminMapWebView.evaluateJavascript("setFleetStudents(${gson.toJson(fleet)});", null)
     }
 
     private fun evaluateHazardAndCalculateRoute(isAccessible: Boolean) {
@@ -728,50 +905,72 @@ class MainActivity : AppCompatActivity() {
 
         students.forEach { st ->
             var inHazard = false
-            if (activeAlert != null) {
+            var proximityWarn = false
+            for (alert in activeAlerts) {
+                if (!alert.active) continue
                 val dist = FloatArray(1)
                 android.location.Location.distanceBetween(
                     st.lat, st.lng,
-                    activeAlert.latitude, activeAlert.longitude,
+                    alert.latitude, alert.longitude,
                     dist
                 )
-                if (dist[0] <= activeAlert.radiusMeters) {
+                if (dist[0] <= alert.radiusMeters) {
                     inHazard = true
+                    break
+                } else if (dist[0] <= alert.radiusMeters + 120f) {
+                    proximityWarn = true
                 }
             }
             st.inHazard = inHazard
+            st.proximityWarning = !inHazard && proximityWarn
 
             val route = pathfinder.generateSafeRoute(st.lat, st.lng, activeAlerts, isAccessible)
             if (route != null) {
                 st.distanceMeters = route.totalDistanceMeters.toInt()
                 st.estMinutes = route.estimatedTimeMinutes
-                st.targetHaven = route.destinationSafeZone.name
+                if (st.inHazard || st.targetHaven.isEmpty()) {
+                    st.targetHaven = route.destinationSafeZone.name
+                }
             } else {
                 st.distanceMeters = 0
                 st.estMinutes = 0
-                st.targetHaven = "Safe Zone"
+                if (st.targetHaven.isEmpty()) {
+                    st.targetHaven = "Safe Zone"
+                }
             }
         }
 
-        val active = students[activeStudentIndex]
+        val active = students.getOrNull(activeStudentIndex)
 
         // Google Maps HUD Views
-        val barGmapsManeuver = findViewById<View>(R.id.barGmapsManeuver)
-        val tvGmapsManeuverIcon = findViewById<TextView>(R.id.tvGmapsManeuverIcon)
-        val tvGmapsPrimaryInstruction = findViewById<TextView>(R.id.tvGmapsPrimaryInstruction)
-        val tvGmapsSecondaryInstruction = findViewById<TextView>(R.id.tvGmapsSecondaryInstruction)
-        val tvGmapsStatusPill = findViewById<TextView>(R.id.tvGmapsStatusPill)
-        val tvGmapsEta = findViewById<TextView>(R.id.tvGmapsEta)
-        val tvGmapsDistance = findViewById<TextView>(R.id.tvGmapsDistance)
-        val tvGmapsHavenName = findViewById<TextView>(R.id.tvGmapsHavenName)
-        val tvGmapsItinerarySteps = findViewById<TextView>(R.id.tvGmapsItinerarySteps)
+        findViewById<View?>(R.id.barGmapsManeuver)
+        findViewById<TextView?>(R.id.tvGmapsManeuverIcon)
+        findViewById<TextView?>(R.id.tvGmapsPrimaryInstruction)
+        findViewById<TextView?>(R.id.tvGmapsSecondaryInstruction)
+        findViewById<TextView?>(R.id.tvGmapsStatusPill)
+        findViewById<TextView?>(R.id.tvGmapsEta)
+        findViewById<TextView?>(R.id.tvGmapsDistance)
+        findViewById<TextView?>(R.id.tvGmapsHavenName)
+        findViewById<TextView?>(R.id.tvGmapsItinerarySteps)
 
         layoutEmergencyBanner.visibility = View.GONE
         findViewById<View?>(R.id.cardGmapsNavigation)?.visibility = View.GONE
         tvSafeRouteInfo.visibility = View.GONE
         btnMoveAllToSafeZone.visibility = View.GONE
 
-        if (active.inHazard && activeAlert != null) {
+        if (loggedRole.equals("Admin", ignoreCase = true)) {
+            if (activeAlerts.isNotEmpty()) {
+                tvSafetyBadge.text = "🚨 ${activeAlerts.size} ACTIVE"
+                tvSafetyBadge.setTextColor(Color.parseColor("#DC2626"))
+                tvSafetyBadge.setBackgroundResource(R.drawable.badge_hazard)
+            } else {
+                tvSafetyBadge.text = "ALL CLEAR"
+                tvSafetyBadge.setTextColor(Color.parseColor("#16A34A"))
+                tvSafetyBadge.setBackgroundResource(R.drawable.badge_safe)
+            }
+            bottomControlCard.visibility = View.GONE
+            btnMoveToSafeZone.visibility = View.GONE
+        } else if (active != null && active.inHazard && activeAlert != null) {
             tvSafetyBadge.text = "🚨 IN HAZARD"
             tvSafetyBadge.setTextColor(Color.parseColor("#DC2626"))
             tvSafetyBadge.setBackgroundResource(R.drawable.badge_hazard)
@@ -784,7 +983,7 @@ class MainActivity : AppCompatActivity() {
                 route.waypoints.forEach { points.add(listOf(it.latitude, it.longitude)) }
                 points.add(listOf(route.destinationSafeZone.latitude, route.destinationSafeZone.longitude))
 
-                val coordsJson = Gson().toJson(points)
+                val coordsJson = gson.toJson(points)
                 if (::mapWebView.isInitialized && isMapLoaded) {
                     mapWebView.evaluateJavascript("setSafeRoute($coordsJson);", null)
                 }
@@ -804,6 +1003,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         refreshMapDisplay()
+        updateAdminActiveAlertsCard()
         updateAdminFleetDisplay()
     }
 
@@ -1066,23 +1266,219 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startServerPolling() {
+    private fun startRealtimeSync() {
+        ensureSseConnected()
         lifecycleScope.launch(Dispatchers.IO) {
             while (true) {
-                try {
-                    val alerts = apiClient.fetchActiveAlerts()
-                    withContext(Dispatchers.Main) {
-                        if (activeAlerts != alerts) {
-                            activeAlerts.clear()
-                            activeAlerts.addAll(alerts)
-                            evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
-                            refreshMapDisplay()
-                            refreshAdminMapDisplay()
-                        }
-                    }
-                } catch (e: Exception) {}
-                kotlinx.coroutines.delay(2500L)
+                syncFromServer(fitMapOnAlertChange = true)
+                kotlinx.coroutines.delay(4000L)
             }
+        }
+    }
+
+    private fun ensureSseConnected() {
+        val current = sseSubscription
+        if (current != null && !current.cancelled) return
+
+        sseSubscription = apiClient.subscribeEvents(lifecycleScope, object : SafePathApiClient.SseListener {
+            override fun onInit(activeAlerts: List<EmergencyAlert>, serverTime: Long) {
+                runOnUiThread {
+                    applyIncomingAlerts(activeAlerts, fitMapOnAlertChange = true)
+                    lifecycleScope.launch { syncFleetOnly() }
+                }
+            }
+
+            override fun onAlertBroadcast(alert: EmergencyAlert, serverTimestamp: Long) {
+                runOnUiThread {
+                    val updated = activeAlerts.filterNot { it.id == alert.id }.toMutableList()
+                    updated.add(0, alert)
+                    applyIncomingAlerts(updated, fitMapOnAlertChange = true)
+                    lifecycleScope.launch { syncFleetOnly() }
+                }
+            }
+
+            override fun onAlertResolved(alertId: String) {
+                runOnUiThread {
+                    val updated = activeAlerts.filterNot { it.id == alertId }
+                    applyIncomingAlerts(updated, fitMapOnAlertChange = false)
+                    lifecycleScope.launch { syncFleetOnly() }
+                }
+            }
+
+            override fun onAlertCleared() {
+                runOnUiThread {
+                    applyIncomingAlerts(emptyList(), fitMapOnAlertChange = false)
+                    lifecycleScope.launch { syncFleetOnly() }
+                }
+            }
+
+            override fun onUserLocationUpdate(user: SafePathApiClient.FleetUser) {
+                runOnUiThread {
+                    applySingleUserUpdate(user)
+                }
+            }
+
+            override fun onUserDeleted(email: String) {
+                runOnUiThread {
+                    removeFleetUser(email)
+                }
+            }
+        })
+    }
+
+    private suspend fun syncFleetOnly() {
+        val users = apiClient.fetchFleetUsers() ?: return
+        withContext(Dispatchers.Main) {
+            applyIncomingFleet(users)
+        }
+    }
+
+    private suspend fun syncFromServer(fitMapOnAlertChange: Boolean = true) {
+        val startedAt = System.currentTimeMillis()
+        val alerts = apiClient.fetchActiveAlerts()
+        val users = apiClient.fetchFleetUsers()
+        val rtt = maxOf(5L, System.currentTimeMillis() - startedAt)
+
+        withContext(Dispatchers.Main) {
+            if (alerts != null || users != null) {
+                lastServerLatencyMs = rtt
+            }
+            if (alerts != null) {
+                applyIncomingAlerts(alerts, fitMapOnAlertChange = fitMapOnAlertChange)
+            }
+            if (users != null) {
+                applyIncomingFleet(users)
+            }
+        }
+    }
+
+    private fun applyIncomingAlerts(incomingAlerts: List<EmergencyAlert>, fitMapOnAlertChange: Boolean) {
+        if (alertSignature(activeAlerts) == alertSignature(incomingAlerts)) {
+            return
+        }
+
+        activeAlerts.clear()
+        activeAlerts.addAll(incomingAlerts)
+
+        if (activeAlerts.isNotEmpty()) {
+            syncAdminControlsToAlert(activeAlerts[0])
+        } else {
+            lastAdminFitAlertSignature = null
+            if (moveRunnable != null) {
+                stopActiveNavigation()
+            }
+        }
+
+        evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
+        refreshAdminMapDisplay(fitView = fitMapOnAlertChange && activeAlerts.isNotEmpty())
+    }
+
+    private fun applyIncomingFleet(fleetUsers: List<SafePathApiClient.FleetUser>) {
+        val prevSig = fleetSignature(students)
+        val filtered = fleetUsers.filter {
+            !it.role.equals("Admin", ignoreCase = true) &&
+                !resolveCanonicalEmail(it.email).equals("admin@safepath.com", ignoreCase = true)
+        }
+        val activeEmail = if (!loggedRole.equals("Admin", ignoreCase = true)) loggedEmail else null
+
+        val updated = mutableListOf<StudentState>()
+        for (u in filtered) {
+            val canonical = resolveCanonicalEmail(u.email)
+            val existing = students.find { resolveCanonicalEmail(it.email) == canonical }
+            val keepLocalPos = (moveRunnable != null && canonical == activeEmail) || (moveAllRunnable != null)
+            val lat = if (keepLocalPos && existing != null) existing.lat else u.latitude
+            val lng = if (keepLocalPos && existing != null) existing.lng else u.longitude
+
+            updated.add(
+                StudentState(
+                    email = canonical,
+                    name = u.name,
+                    lat = lat,
+                    lng = lng,
+                    inHazard = existing?.inHazard ?: (u.status == "IN HAZARD"),
+                    proximityWarning = existing?.proximityWarning ?: (u.status == "PROXIMITY WARNING"),
+                    serverStatus = u.status,
+                    distanceMeters = u.distanceMeters ?: existing?.distanceMeters ?: 0,
+                    estMinutes = u.estMinutes ?: existing?.estMinutes ?: 0,
+                    targetHaven = u.targetHaven ?: existing?.targetHaven ?: ""
+                )
+            )
+        }
+
+        if (activeEmail != null && updated.none { it.email == activeEmail }) {
+            students.find { resolveCanonicalEmail(it.email) == activeEmail }?.let { updated.add(0, it) }
+        }
+
+        if (updated.isNotEmpty()) {
+            students.clear()
+            students.addAll(updated)
+            if (activeEmail != null) {
+                val idx = students.indexOfFirst { it.email == activeEmail }
+                if (idx != -1) activeStudentIndex = idx
+            } else if (activeStudentIndex !in students.indices) {
+                activeStudentIndex = 0
+            }
+        }
+
+        if (prevSig != fleetSignature(students)) {
+            evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
+        }
+    }
+
+    private fun applySingleUserUpdate(user: SafePathApiClient.FleetUser) {
+        if (user.role.equals("Admin", ignoreCase = true) ||
+            resolveCanonicalEmail(user.email).equals("admin@safepath.com", ignoreCase = true)
+        ) {
+            return
+        }
+
+        val canonical = resolveCanonicalEmail(user.email)
+        val activeEmail = if (!loggedRole.equals("Admin", ignoreCase = true)) loggedEmail else null
+        if (moveRunnable != null && canonical == activeEmail) return
+
+        val existing = students.find { resolveCanonicalEmail(it.email) == canonical }
+        if (existing != null) {
+            existing.name = user.name
+            existing.lat = user.latitude
+            existing.lng = user.longitude
+            existing.serverStatus = user.status
+            if (user.distanceMeters != null) existing.distanceMeters = user.distanceMeters
+            if (user.estMinutes != null) existing.estMinutes = user.estMinutes
+            if (user.targetHaven != null) existing.targetHaven = user.targetHaven
+        } else {
+            students.add(
+                StudentState(
+                    email = canonical,
+                    name = user.name,
+                    lat = user.latitude,
+                    lng = user.longitude,
+                    inHazard = user.status == "IN HAZARD",
+                    proximityWarning = user.status == "PROXIMITY WARNING",
+                    serverStatus = user.status,
+                    distanceMeters = user.distanceMeters ?: 0,
+                    estMinutes = user.estMinutes ?: 0,
+                    targetHaven = user.targetHaven ?: ""
+                )
+            )
+        }
+
+        evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
+    }
+
+    private fun removeFleetUser(rawEmail: String) {
+        val canonical = resolveCanonicalEmail(rawEmail)
+        val activeEmail = if (!loggedRole.equals("Admin", ignoreCase = true)) loggedEmail else null
+        if (activeEmail != null && canonical == activeEmail) return
+
+        val removed = students.removeAll { resolveCanonicalEmail(it.email) == canonical }
+        if (removed) {
+            if (activeEmail != null) {
+                val idx = students.indexOfFirst { it.email == activeEmail }
+                if (idx != -1) activeStudentIndex = idx
+            } else if (activeStudentIndex !in students.indices) {
+                activeStudentIndex = 0
+            }
+            evaluateHazardAndCalculateRoute(switchAccessibility.isChecked)
         }
     }
 
@@ -1097,7 +1493,7 @@ class MainActivity : AppCompatActivity() {
                     NetworkStatus.OFFLINE -> "🚫 Offline"
                 }
                 tvGpsAccuracy.text = "🎯 ±3.5m"
-                tvLatency.text = "⚡ 14ms"
+                tvLatency.text = "⚡ ${lastServerLatencyMs}ms"
                 tvBattery.text = "🔋 ${metricsManager.getBatteryLevel()}%"
                 kotlinx.coroutines.delay(2000L)
             }

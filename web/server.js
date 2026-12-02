@@ -398,7 +398,12 @@ const server = http.createServer(async (req, res) => {
 
     // Keep alive heartbeat ping every 15 seconds
     const interval = setInterval(() => {
-      res.write(': heartbeat\n\n');
+      try {
+        res.write(': heartbeat\n\n');
+      } catch (err) {
+        clearInterval(interval);
+        sseClients.delete(clientRecord);
+      }
     }, 15000);
 
     req.on('close', () => {
@@ -437,7 +442,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       // Find matching type template
-      const template = campusData?.emergencyTypes.find(t => t.id === data.type) || {
+      const template = campusData?.emergencyTypes.find(t => t.id === data.type || t.name === data.type) || {
         id: data.type,
         name: data.type,
         icon: '⚠️',

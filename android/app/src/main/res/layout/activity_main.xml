@@ -904,7 +904,38 @@
                 android:id="@+id/adminMapWebView"
                 android:layout_width="match_parent"
                 android:layout_height="250dp"
-                android:layout_marginBottom="12dp" />
+                android:layout_marginBottom="10dp" />
+
+            <!-- Active Dispatched Alerts Banner (Real-Time Sync with Web & Mobile) -->
+            <LinearLayout
+                android:id="@+id/cardAdminActiveAlerts"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:background="@drawable/banner_hazard_pin_light"
+                android:padding="12dp"
+                android:layout_marginBottom="12dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvAdminActiveAlertsHeader"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="🚨 ACTIVE DISPATCHED ALERTS (1)"
+                    android:textColor="#991B1B"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvAdminActiveAlertsDetails"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text=""
+                    android:textColor="#7F1D1D"
+                    android:textSize="11sp"
+                    android:lineSpacingExtra="2dp" />
+            </LinearLayout>
 
             <!-- Dispatch Controls Card -->
             <LinearLayout
@@ -962,7 +993,7 @@
                     android:id="@+id/seekBarAdminRadius"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:max="600"
+                    android:max="800"
                     android:min="50"
                     android:progress="200"
                     android:thumbTint="#DC2626"
@@ -1033,6 +1064,7 @@
                     android:layout_marginBottom="10dp">
 
                     <TextView
+                        android:id="@+id/tvAdminFleetTitle"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
@@ -1054,139 +1086,11 @@
                         android:padding="0dp" />
                 </LinearLayout>
 
-                <!-- Student 1: Daniel -->
                 <LinearLayout
+                    android:id="@+id/layoutAdminFleetContainer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="horizontal"
-                    android:paddingVertical="7dp"
-                    android:gravity="center_vertical">
-                    <TextView
-                        android:id="@+id/tvFleetNameDaniel"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="🧑 Daniel"
-                        android:textColor="#0F172A"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/tvFleetStatusDaniel"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="🟢 Safe (SZ1)"
-                        android:textColor="#16A34A"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-                <View android:layout_width="match_parent" android:layout_height="0.5dp" android:background="#E2E8F0" />
-
-                <!-- Student 2: Johan -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal"
-                    android:paddingVertical="7dp"
-                    android:gravity="center_vertical">
-                    <TextView
-                        android:id="@+id/tvFleetNameJohan"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="🧑 Johan"
-                        android:textColor="#0F172A"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/tvFleetStatusJohan"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="🟢 Safe (SZ1)"
-                        android:textColor="#16A34A"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-                <View android:layout_width="match_parent" android:layout_height="0.5dp" android:background="#E2E8F0" />
-
-                <!-- Student 3: Jie -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal"
-                    android:paddingVertical="7dp"
-                    android:gravity="center_vertical">
-                    <TextView
-                        android:id="@+id/tvFleetNameJie"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="🧑 Jie"
-                        android:textColor="#0F172A"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/tvFleetStatusJie"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="🟢 Safe (SZ2)"
-                        android:textColor="#16A34A"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-                <View android:layout_width="match_parent" android:layout_height="0.5dp" android:background="#E2E8F0" />
-
-                <!-- Student 4: Yu -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal"
-                    android:paddingVertical="7dp"
-                    android:gravity="center_vertical">
-                    <TextView
-                        android:id="@+id/tvFleetNameYu"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="🧑 Yu"
-                        android:textColor="#0F172A"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/tvFleetStatusYu"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="🟢 Safe (SZ3)"
-                        android:textColor="#16A34A"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-                <View android:layout_width="match_parent" android:layout_height="0.5dp" android:background="#E2E8F0" />
-
-                <!-- Student 5: Siling -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal"
-                    android:paddingVertical="7dp"
-                    android:gravity="center_vertical">
-                    <TextView
-                        android:id="@+id/tvFleetNameSiling"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="🧑 Siling"
-                        android:textColor="#0F172A"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                    <TextView
-                        android:id="@+id/tvFleetStatusSiling"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="🟢 Safe (SZ1)"
-                        android:textColor="#16A34A"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
+                    android:orientation="vertical" />
 
             </LinearLayout>
 

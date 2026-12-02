@@ -1,13 +1,21 @@
 package edu.cpsc515.safepath.network
 
 import com.google.gson.Gson
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import edu.cpsc515.safepath.data.model.*
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.Closeable
+import java.util.concurrent.TimeUnit
 
 /**
  * SafePathApiClient - REST & SSE Network Manager for Android
@@ -28,9 +36,252 @@ class SafePathApiClient(private val baseUrl: String = DEFAULT_BASE_URL) {
         var DEFAULT_BASE_URL = ONLINE_SERVER_URL
     }
 
-    private val client = OkHttpClient.Builder().build()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    // Dedicated client with unlimited read timeout for long-lived SSE (/api/events) streams.
+    private val sseClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    data class FleetUser(
+        val email: String,
+        val name: String,
+        val role: String,
+        val latitude: Double,
+        val longitude: Double,
+        val status: String = "NORMAL",
+        val distanceMeters: Int? = null,
+        val estMinutes: Int? = null,
+        val targetHaven: String? = null,
+        val isMockLocation: Boolean = false,
+        val locationName: String = ""
+    )
+
+    interface SseListener {
+        fun onConnected() {}
+        fun onInit(activeAlerts: List<EmergencyAlert>, serverTime: Long)
+        fun onAlertBroadcast(alert: EmergencyAlert, serverTimestamp: Long)
+        fun onAlertResolved(alertId: String)
+        fun onAlertCleared()
+        fun onUserLocationUpdate(user: FleetUser)
+        fun onUserDeleted(email: String)
+        fun onError(error: Throwable) {}
+    }
+
+    class SseSubscription internal constructor(
+        private val scope: CoroutineScope,
+        private val onStop: () -> Unit
+    ) : Closeable {
+        @Volatile
+        internal var cancelled = false
+        @Volatile
+        internal var activeCall: Call? = null
+        internal var job: Job? = null
+
+        override fun close() {
+            cancelled = true
+            activeCall?.cancel()
+            job?.cancel()
+            onStop()
+        }
+    }
+
+    private fun JsonObject.optString(key: String, fallback: String? = null): String? {
+        val el = get(key) ?: return fallback
+        return if (el.isJsonNull) fallback else el.asString
+    }
+
+    private fun JsonObject.optDouble(key: String, fallback: Double): Double {
+        val el = get(key) ?: return fallback
+        return if (el.isJsonNull) fallback else try { el.asDouble } catch (_: Exception) { fallback }
+    }
+
+    private fun JsonObject.optInt(key: String): Int? {
+        val el = get(key) ?: return null
+        return if (el.isJsonNull) null else try { el.asInt } catch (_: Exception) { null }
+    }
+
+    private fun JsonObject.optLong(key: String, fallback: Long): Long {
+        val el = get(key) ?: return fallback
+        return if (el.isJsonNull) fallback else try { el.asLong } catch (_: Exception) { fallback }
+    }
+
+    private fun JsonObject.optBoolean(key: String, fallback: Boolean): Boolean {
+        val el = get(key) ?: return fallback
+        return if (el.isJsonNull) fallback else try { el.asBoolean } catch (_: Exception) { fallback }
+    }
+
+    private fun parseAlert(obj: JsonObject): EmergencyAlert {
+        val id = obj.optString("id") ?: "alert-${System.currentTimeMillis()}"
+        val typeStr = obj.optString("type") ?: obj.optString("name") ?: "Hazardous Materials"
+        val sevStr = obj.optString("severity") ?: "CRITICAL"
+        val title = obj.optString("title") ?: obj.optString("name") ?: "$typeStr Declared"
+        val instructions = obj.optString("instructions") ?: "Evacuate immediately"
+        val lat = obj.optDouble("latitude", 33.8800)
+        val lng = obj.optDouble("longitude", -117.8860)
+        val radius = obj.optDouble("radiusMeters", 220.0)
+        val safeZoneId = obj.optString("recommendedSafeZoneId") ?: "SZ1"
+        val timestamp = obj.optLong("timestamp", 0L)
+        val active = obj.optBoolean("active", true)
+        val broadcastBy = obj.optString("broadcastBy") ?: "Campus Emergency Operations Center (Admin)"
+
+        return EmergencyAlert(
+            id = id,
+            type = AlertType.fromString(typeStr),
+            severity = try { AlertSeverity.valueOf(sevStr.uppercase()) } catch (_: Exception) { AlertSeverity.CRITICAL },
+            title = title,
+            instructions = instructions,
+            latitude = lat,
+            longitude = lng,
+            radiusMeters = radius,
+            recommendedSafeZoneId = safeZoneId,
+            timestamp = timestamp,
+            active = active,
+            broadcastBy = broadcastBy
+        )
+    }
+
+    private fun parseFleetUser(obj: JsonObject): FleetUser? {
+        val email = obj.optString("email")?.trim()?.lowercase() ?: return null
+        if (email.isEmpty()) return null
+        val lat = obj.optDouble("latitude", Double.NaN)
+        val lng = obj.optDouble("longitude", Double.NaN)
+        if (lat.isNaN() || lng.isNaN()) return null
+
+        return FleetUser(
+            email = email,
+            name = obj.optString("name") ?: email.substringBefore("@"),
+            role = obj.optString("role") ?: (if (email == "admin@safepath.com") "Admin" else "Student"),
+            latitude = lat,
+            longitude = lng,
+            status = obj.optString("status") ?: "NORMAL",
+            distanceMeters = obj.optInt("distanceMeters"),
+            estMinutes = obj.optInt("estMinutes"),
+            targetHaven = obj.optString("targetHaven"),
+            isMockLocation = obj.optBoolean("isMockLocation", false),
+            locationName = obj.optString("locationName") ?: ""
+        )
+    }
+
+    /**
+     * Opens a persistent Server-Sent Events (SSE) subscription to `/api/events` with automatic reconnect.
+     */
+    fun subscribeEvents(scope: CoroutineScope, listener: SseListener): SseSubscription {
+        val subscription = SseSubscription(scope) {}
+        subscription.job = scope.launch(Dispatchers.IO) {
+            var backoffMs = 1000L
+            while (isActive && !subscription.cancelled) {
+                try {
+                    val request = Request.Builder()
+                        .url("$baseUrl/api/events")
+                        .header("Accept", "text/event-stream")
+                        .header("Cache-Control", "no-cache")
+                        .get()
+                        .build()
+
+                    val call = sseClient.newCall(request)
+                    subscription.activeCall = call
+
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("SSE HTTP ${response.code}")
+                        }
+                        val source = response.body?.source() ?: throw IllegalStateException("Empty SSE body")
+                        backoffMs = 1000L
+                        listener.onConnected()
+
+                        var currentEvent = "message"
+                        val dataBuilder = StringBuilder()
+
+                        while (isActive && !subscription.cancelled) {
+                            val line = source.readUtf8Line() ?: break
+                            when {
+                                line.startsWith(":") -> {
+                                    // SSE heartbeat comment
+                                }
+                                line.startsWith("event:") -> {
+                                    currentEvent = line.substringAfter("event:").trim()
+                                }
+                                line.startsWith("data:") -> {
+                                    if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
+                                    dataBuilder.append(line.substringAfter("data:").trimStart())
+                                }
+                                line.isEmpty() -> {
+                                    if (dataBuilder.isNotEmpty()) {
+                                        dispatchSseEvent(currentEvent, dataBuilder.toString(), listener)
+                                        dataBuilder.setLength(0)
+                                    }
+                                    currentEvent = "message"
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (!subscription.cancelled) {
+                        listener.onError(e)
+                    }
+                } finally {
+                    subscription.activeCall = null
+                }
+
+                if (!subscription.cancelled && isActive) {
+                    delay(backoffMs)
+                    backoffMs = minOf(backoffMs * 2, 8000L)
+                }
+            }
+        }
+        return subscription
+    }
+
+    private fun dispatchSseEvent(eventType: String, payload: String, listener: SseListener) {
+        try {
+            val json = JsonParser.parseString(payload).asJsonObject
+            when (eventType) {
+                "init" -> {
+                    val alerts = mutableListOf<EmergencyAlert>()
+                    val arr = json.getAsJsonArray("activeAlerts")
+                    if (arr != null) {
+                        for (el in arr) {
+                            if (el.isJsonObject) alerts.add(parseAlert(el.asJsonObject))
+                        }
+                    }
+                    val serverTime = json.optLong("serverTime", System.currentTimeMillis())
+                    listener.onInit(alerts, serverTime)
+                }
+                "alert_broadcast" -> {
+                    val alertObj = json.getAsJsonObject("alert") ?: return
+                    val alert = parseAlert(alertObj)
+                    val serverTs = json.optLong("serverTimestamp", alert.timestamp)
+                    listener.onAlertBroadcast(alert, serverTs)
+                }
+                "alert_resolved" -> {
+                    val alertId = json.optString("alertId") ?: return
+                    listener.onAlertResolved(alertId)
+                }
+                "alert_cleared" -> {
+                    listener.onAlertCleared()
+                }
+                "user_location_update" -> {
+                    val user = parseFleetUser(json) ?: return
+                    listener.onUserLocationUpdate(user)
+                }
+                "USER_DELETED" -> {
+                    val email = json.optString("email")?.trim()?.lowercase() ?: return
+                    listener.onUserDeleted(email)
+                }
+            }
+        } catch (e: Exception) {
+            listener.onError(e)
+        }
+    }
 
     data class AuthResult(
         val success: Boolean,
@@ -247,57 +498,62 @@ class SafePathApiClient(private val baseUrl: String = DEFAULT_BASE_URL) {
         }
     }
 
-    suspend fun fetchActiveAlerts(): List<EmergencyAlert> = withContext(Dispatchers.IO) {
+    suspend fun fetchActiveAlerts(): List<EmergencyAlert>? = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder()
                 .url("$baseUrl/api/alerts")
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            val json = response.body?.string() ?: return@withContext emptyList()
-            val jsonObject = JsonParser.parseString(json).asJsonObject
-            val activeArray = jsonObject.getAsJsonArray("active") ?: return@withContext emptyList()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext null
+                val json = response.body?.string() ?: return@withContext null
+                val jsonObject = JsonParser.parseString(json).asJsonObject
+                val activeArray = jsonObject.getAsJsonArray("active") ?: return@withContext emptyList()
 
-            val alerts = mutableListOf<EmergencyAlert>()
-            for (element in activeArray) {
-                val obj = element.asJsonObject
-                val id = obj.get("id")?.asString ?: "alert-${System.currentTimeMillis()}"
-                val typeStr = obj.get("type")?.asString ?: "Hazardous Materials"
-                val sevStr = obj.get("severity")?.asString ?: "CRITICAL"
-                val title = obj.get("title")?.asString ?: "$typeStr Declared"
-                val instructions = obj.get("instructions")?.asString ?: "Evacuate immediately"
-                val lat = obj.get("latitude")?.asDouble ?: 33.8800
-                val lng = obj.get("longitude")?.asDouble ?: -117.8860
-                val radius = obj.get("radiusMeters")?.asDouble ?: 220.0
-                val safeZoneId = obj.get("recommendedSafeZoneId")?.asString ?: "SZ1"
-                val active = obj.get("active")?.asBoolean ?: true
-
-                alerts.add(
-                    EmergencyAlert(
-                        id = id,
-                        type = AlertType.fromString(typeStr),
-                        severity = try { AlertSeverity.valueOf(sevStr.uppercase()) } catch (_: Exception) { AlertSeverity.CRITICAL },
-                        title = title,
-                        instructions = instructions,
-                        latitude = lat,
-                        longitude = lng,
-                        radiusMeters = radius,
-                        recommendedSafeZoneId = safeZoneId,
-                        active = active
-                    )
-                )
+                val alerts = mutableListOf<EmergencyAlert>()
+                for (element in activeArray) {
+                    if (element.isJsonObject) {
+                        alerts.add(parseAlert(element.asJsonObject))
+                    }
+                }
+                alerts
             }
-            alerts
         } catch (e: Exception) {
-            emptyList()
+            null
+        }
+    }
+
+    suspend fun fetchFleetUsers(): List<FleetUser>? = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder()
+                .url("$baseUrl/api/users")
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext null
+                val json = response.body?.string() ?: return@withContext null
+                val jsonObject = JsonParser.parseString(json).asJsonObject
+                val usersArray = jsonObject.getAsJsonArray("users") ?: return@withContext emptyList()
+
+                val users = mutableListOf<FleetUser>()
+                for (element in usersArray) {
+                    if (element.isJsonObject) {
+                        parseFleetUser(element.asJsonObject)?.let { users.add(it) }
+                    }
+                }
+                users
+            }
+        } catch (e: Exception) {
+            null
         }
     }
 
     suspend fun broadcastAdminAlert(alert: EmergencyAlert): Boolean = withContext(Dispatchers.IO) {
         try {
             val payload = mapOf(
-                "type" to alert.type.displayName,
+                "type" to alert.type.serverId,
                 "severity" to alert.severity.name,
                 "title" to alert.title,
                 "instructions" to alert.instructions,
@@ -312,8 +568,24 @@ class SafePathApiClient(private val baseUrl: String = DEFAULT_BASE_URL) {
                 .post(body)
                 .build()
 
-            val response = client.newCall(request).execute()
-            response.isSuccessful
+            client.newCall(request).execute().use { response ->
+                response.isSuccessful
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    suspend fun resolveAlert(alertId: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder()
+                .url("$baseUrl/api/alerts/$alertId")
+                .delete()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                response.isSuccessful
+            }
         } catch (e: Exception) {
             false
         }

@@ -144,10 +144,18 @@
 
     var adminPinMarker = null;
     var adminPreviewCircle = null;
-    var hazardCircle = null;
-    var hazardMarker = null;
+    var hazardLayers = [];
     var fleetMarkers = {};
     var havenMarkers = {};
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     var safeHavens = [
       { id: 'SZ1', name: 'North Quad Assembly (SZ1)', lat: 33.8842, lng: -117.8855 },
@@ -253,43 +261,66 @@
       }
     }
 
-    function setHazard(lat, lng, radiusMeters, name) {
+    function setHazards(alerts, fitView) {
       clearHazard();
-      hazardCircle = L.circle([lat, lng], {
-        radius: radiusMeters,
-        color: '#dc2626',
-        dashArray: '6, 6',
-        fillColor: '#ef4444',
-        fillOpacity: 0.18,
-        weight: 2.5
-      }).addTo(map);
+      if (!alerts || !alerts.length) return;
 
-      var hazardSignHtml = '<div style="position:relative;">' +
-                             '<div style="background:#dc2626; width:34px; height:34px; border-radius:50%; border:3px solid #ffffff; box-shadow:0 2px 10px rgba(220,38,38,0.55); display:flex; align-items:center; justify-content:center; color:#ffffff; font-size:16px; font-weight:bold;">🚨</div>' +
-                             '<div style="position:absolute; top:-26px; left:50%; transform:translateX(-50%); background:#dc2626; color:#ffffff; font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px; border:1px solid #ffffff; white-space:nowrap; box-shadow:0 2px 6px rgba(0,0,0,0.25); pointer-events:none;">⚠️ ' + (name || 'HAZARD ZONE') + '</div>' +
-                           '</div>';
+      var combinedBounds = null;
+      alerts.forEach(function(a) {
+        var lat = Number(a.latitude);
+        var lng = Number(a.longitude);
+        var radiusMeters = Number(a.radiusMeters) || 200;
+        var safeName = escapeHtml(a.title || a.name || 'HAZARD ZONE');
 
-      var hazardSignIcon = L.divIcon({
-        className: '',
-        html: hazardSignHtml,
-        iconSize: [34, 34],
-        iconAnchor: [17, 17]
+        var circle = L.circle([lat, lng], {
+          radius: radiusMeters,
+          color: '#dc2626',
+          dashArray: '6, 6',
+          fillColor: '#ef4444',
+          fillOpacity: 0.18,
+          weight: 2.5
+        }).addTo(map);
+        circle.bindPopup('<strong>🚨 ACTIVE HAZARD ZONE: ' + safeName + '</strong><br/>Affected Area Radius: ' + Math.round(radiusMeters) + 'm');
+        hazardLayers.push(circle);
+
+        var hazardSignHtml = '<div style="position:relative;">' +
+                               '<div style="background:#dc2626; width:34px; height:34px; border-radius:50%; border:3px solid #ffffff; box-shadow:0 2px 10px rgba(220,38,38,0.55); display:flex; align-items:center; justify-content:center; color:#ffffff; font-size:16px; font-weight:bold;">🚨</div>' +
+                               '<div style="position:absolute; top:-26px; left:50%; transform:translateX(-50%); background:#dc2626; color:#ffffff; font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px; border:1px solid #ffffff; max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; box-shadow:0 2px 6px rgba(0,0,0,0.25); pointer-events:none;">⚠️ ' + safeName + '</div>' +
+                             '</div>';
+
+        var hazardSignIcon = L.divIcon({
+          className: '',
+          html: hazardSignHtml,
+          iconSize: [34, 34],
+          iconAnchor: [17, 17]
+        });
+
+        var marker = L.marker([lat, lng], { icon: hazardSignIcon, zIndexOffset: 2500 }).addTo(map);
+        marker.bindPopup('<strong>🚨 HAZARD: ' + safeName + '</strong><br/><span>Affected Area Radius: ' + Math.round(radiusMeters) + 'm</span>');
+        hazardLayers.push(marker);
+
+        var cBounds = circle.getBounds();
+        if (!combinedBounds) {
+          combinedBounds = cBounds;
+        } else {
+          combinedBounds.extend(cBounds);
+        }
       });
 
-      hazardMarker = L.marker([lat, lng], { icon: hazardSignIcon, zIndexOffset: 2500 }).addTo(map);
-      hazardMarker.bindPopup('<strong>🚨 HAZARD: ' + (name || 'Emergency Zone') + '</strong><br/><span>Affected Area Radius: ' + radiusMeters + 'm</span>');
-      hazardCircle.bindPopup('<strong>🚨 ACTIVE HAZARD ZONE: ' + (name || 'Emergency Zone') + '</strong><br/>Affected Area Radius: ' + radiusMeters + 'm');
+      if (fitView && combinedBounds) {
+        map.fitBounds(combinedBounds, { padding: [24, 24], maxZoom: 16 });
+      }
+    }
+
+    function setHazard(lat, lng, radiusMeters, name) {
+      setHazards([{ latitude: lat, longitude: lng, radiusMeters: radiusMeters, title: name }], false);
     }
 
     function clearHazard() {
-      if (hazardCircle) {
-        map.removeLayer(hazardCircle);
-        hazardCircle = null;
-      }
-      if (hazardMarker) {
-        map.removeLayer(hazardMarker);
-        hazardMarker = null;
-      }
+      hazardLayers.forEach(function(layer) {
+        map.removeLayer(layer);
+      });
+      hazardLayers = [];
       if (adminPreviewCircle) {
         map.removeLayer(adminPreviewCircle);
         adminPreviewCircle = null;
@@ -315,10 +346,12 @@
 
       students.forEach(function(s) {
         var pinClass = s.inHazard ? 'fleet-pin danger' : 'fleet-pin';
-        var statusBadge = s.inHazard ? '⚠️' : '✓';
+        var statusBadge = s.inHazard ? '⚠️' : (s.proximityWarning ? '⚡' : '✓');
+        var statusLabel = s.inHazard ? '⚠️ IN HAZARD' : (s.proximityWarning ? '⚡ PROXIMITY WARNING' : '✓ SAFE');
+        var safeStudentName = escapeHtml(s.name);
         var html = '<div style="position:relative;">' +
                      '<div class="' + pinClass + '">👤</div>' +
-                     '<div class="pin-label">' + s.name + ' ' + statusBadge + '</div>' +
+                     '<div class="pin-label">' + safeStudentName + ' ' + statusBadge + '</div>' +
                    '</div>';
 
         var icon = L.divIcon({
@@ -329,7 +362,7 @@
         });
 
         var m = L.marker([s.lat, s.lng], { icon: icon, zIndexOffset: 1000 }).addTo(map);
-        m.bindPopup('<strong>🧑 ' + s.name + '</strong><br/>Status: ' + (s.inHazard ? '⚠️ IN HAZARD' : '✓ SAFE'));
+        m.bindPopup('<strong>🧑 ' + safeStudentName + '</strong><br/>Status: ' + statusLabel);
         fleetMarkers[s.email] = m;
       });
     }
